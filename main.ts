@@ -217,14 +217,16 @@ function solve(buf) {
     if (len <= 10) return decode26(code, len);
     return buf.toString('latin1', code, code + len);
   }
+  // Lex order: lexkey first; on a lexkey tie the first 10 chars are equal, so
+  // only a full compare decides (a shorter word is NOT always smaller: two
+  // long words can differ past char 10, inside the shorter one). JS string
+  // compare is byte order for a-z and puts a true prefix first.
   function candLess(lk, len, code, tLk, tLen, tCode, j) {
     if (lk !== tLk[j]) return lk < tLk[j];
-    if (len !== tLen[j]) return len < tLen[j];
     return wordOf(code, len) < wordOf(tCode[j], tLen[j]);
   }
   function slotLess(tLk, tLen, tCode, a, b) {
     if (tLk[a] !== tLk[b]) return tLk[a] < tLk[b];
-    if (tLen[a] !== tLen[b]) return tLen[a] < tLen[b];
     return wordOf(tCode[a], tLen[a]) < wordOf(tCode[b], tLen[b]);
   }
 
@@ -313,7 +315,6 @@ function solve(buf) {
       let before;
       if (fCount[cur] !== fCount[o]) before = fCount[cur] > fCount[o];
       else if (fLk[cur] !== fLk[o]) before = fLk[cur] < fLk[o];
-      else if (fLen[cur] !== fLen[o]) before = fLen[cur] < fLen[o];
       else before = wordOf(fCode[cur], fLen[cur]) < wordOf(fCode[o], fLen[o]);
       if (!before) break;
       order[b2 + 1] = o;
