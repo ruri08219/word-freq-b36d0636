@@ -1,0 +1,343 @@
+// Fastest Top-10 Word Frequency Sprint in Node (make.fun b36d0636).
+// Reads the only file in /input (<id>.in), writes /output/<id>.out:
+// the 10 most frequent lowercase a-z words, '<word> <count>' per line,
+// count descending, then word lexicographically ascending.
+//
+// Counting is a single byte scan with three tiers, so the hot path never
+// allocates a string or hashes text:
+//   len 1-4   : direct Int32Array counters indexed by the base-26 word code
+//   len 5-10  : open-addressing table (typed arrays) keyed by the exact
+//               base-26 code packed with the length — no collisions possible
+//   len 11+   : open-addressing table keyed by a sampled hash, every hit
+//               verified byte-exactly against the stored slice
+// A base-27 lexkey (digits+1, zero-padded to 10) is accumulated during the
+// scan, so lexicographic order is a single numeric compare. Top-10 selection
+// finds the threshold count with a histogram, then keeps the smallest few
+// tied words by lexkey — only finalists are ever turned into strings.
+import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
+
+const POW27 = [1, 27, 729, 19683, 531441, 14348907, 387420489, 10460353203, 282429536481, 7625597484987, 205891132094649];
+
+function decode26(code, len) {
+  const ch = new Array(len);
+  for (let k = len - 1; k >= 0; k--) { ch[k] = code % 26; code = Math.floor(code / 26); }
+  let s = '';
+  for (let k = 0; k < len; k++) s += String.fromCharCode(ch[k] + 97);
+  return s;
+}
+function solve(buf) {
+  const n = buf.length;
+
+  const t1 = new Int32Array(26);
+  const t2 = new Int32Array(676);
+  let t3 = null, t4 = null;
+  const distinct = []; // (len<<19)|code26 for len<=4, in first-seen order
+  const distinctLk = []; // lexkey per distinct entry above
+
+  // mid tier (len 5..10): open addressing, key = code26*16+len (exact, < 2^53)
+  let mKeys = new Float64Array(131072);
+  let mCounts = new Int32Array(131072);
+  let mLk = new Float64Array(131072);
+  let mMask = 131071;
+  let mSize = 0;
+  const mKeysList = [];
+  const mIdxList = [];
+
+  // long tier (len>=11): open addressing on sampled hash + exact slice compare
+  let lHash = new Int32Array(8192);
+  let lStart = new Int32Array(8192);
+  let lLen = new Int32Array(8192);
+  let lCount = new Int32Array(8192);
+  let lLk = new Float64Array(8192);
+  let lMask = 8191;
+  let lSize = 0;
+  const lDistinct = [];
+
+  let i = 0;
+  while (i < n) {
+    let b = buf[i];
+    if (b < 97 || b > 122) { i++; continue; }
+    const start = i;
+    // unrolled cascade for the first 4 chars, generic loop for chars 5..10
+    let code = b - 97, lk = b - 96, len = 1;
+    i++;
+    b = buf[i];
+    if (b >= 97 && b <= 122) {
+      code = code * 26 + (b - 97); lk = lk * 27 + (b - 96); len = 2; i++;
+      b = buf[i];
+      if (b >= 97 && b <= 122) {
+        code = code * 26 + (b - 97); lk = lk * 27 + (b - 96); len = 3; i++;
+        b = buf[i];
+        if (b >= 97 && b <= 122) {
+          code = code * 26 + (b - 97); lk = lk * 27 + (b - 96); len = 4; i++;
+          while (len < 10) {
+            b = buf[i];
+            if (!(b >= 97 && b <= 122)) break;
+            code = code * 26 + (b - 97); lk = lk * 27 + (b - 96);
+            len++; i++;
+          }
+        }
+      }
+    }
+    lk = lk * POW27[10 - len];
+    if (len === 10 && i < n) {
+      b = buf[i];
+      if (b >= 97 && b <= 122) {
+        // long word: JS-scan 24 tail chars, then windowed native memchr
+        let tail = 0;
+        while (i < n && tail < 24) {
+          b = buf[i];
+          if (b < 97 || b > 122) break;
+          len++; i++; tail++;
+        }
+        if (tail === 24 && i < n) {
+          b = buf[i];
+          if (b >= 97 && b <= 122) {
+            let end = n;
+            let w0 = i;
+            while (true) {
+              const w1 = w0 + 4096 < n ? w0 + 4096 : n;
+              const win = buf.subarray(w0, w1);
+              let m = -1;
+              let p = win.indexOf(32); if (p >= 0) m = p;
+              p = win.indexOf(10); if (p >= 0 && (m < 0 || p < m)) m = p;
+              p = win.indexOf(9); if (p >= 0 && (m < 0 || p < m)) m = p;
+              p = win.indexOf(13); if (p >= 0 && (m < 0 || p < m)) m = p;
+              if (m >= 0) { end = w0 + m; break; }
+              if (w1 >= n) { end = n; break; }
+              w0 = w1;
+            }
+            len += end - i;
+            i = end;
+          }
+        }
+      }
+    }
+    if (len <= 4) {
+      let tab;
+      if (len === 1) tab = t1;
+      else if (len === 2) tab = t2;
+      else if (len === 3) { if (t3 === null) t3 = new Int32Array(17576); tab = t3; }
+      else { if (t4 === null) t4 = new Int32Array(456976); tab = t4; }
+      const c = tab[code] + 1;
+      tab[code] = c;
+      if (c === 1) { distinct.push((len << 19) | code); distinctLk.push(lk); }
+    } else if (len <= 10) {
+      const key = code * 16 + len;
+      let hh = Math.imul((key | 0) ^ len, 2654435761);
+      let idx = (hh ^ (hh >>> 16)) & mMask;
+      while (true) {
+        const k = mKeys[idx];
+        if (k === key) { mCounts[idx]++; break; }
+        if (k === 0) {
+          mKeys[idx] = key; mCounts[idx] = 1; mLk[idx] = lk;
+          mKeysList.push(key); mIdxList.push(idx);
+          if (++mSize * 10 > mKeys.length * 7) {
+            const cap = mKeys.length * 2;
+            const countsSnap = new Int32Array(mKeysList.length);
+            const lkSnap = new Float64Array(mKeysList.length);
+            for (let q = 0; q < mKeysList.length; q++) { countsSnap[q] = mCounts[mIdxList[q]]; lkSnap[q] = mLk[mIdxList[q]]; }
+            mKeys = new Float64Array(cap); mCounts = new Int32Array(cap); mLk = new Float64Array(cap); mMask = cap - 1;
+            for (let q = 0; q < mKeysList.length; q++) {
+              const kk = mKeysList[q];
+              let hh2 = Math.imul((kk | 0) ^ (kk % 16), 2654435761);
+              let ix = (hh2 ^ (hh2 >>> 16)) & mMask;
+              while (mKeys[ix] !== 0) ix = (ix + 1) & mMask;
+              mKeys[ix] = kk; mCounts[ix] = countsSnap[q]; mLk[ix] = lkSnap[q]; mIdxList[q] = ix;
+            }
+          }
+          break;
+        }
+        idx = (idx + 1) & mMask;
+      }
+    } else {
+      // sampled hash: first-10 code + length + head/tail/middle bytes.
+      // Collisions are harmless: hits are verified byte-exactly below.
+      let h = Math.imul((code | 0) ^ len, 2654435761);
+      let p = start + 10;
+      const q = p + 8 < i ? p + 8 : i;
+      for (; p < q; p++) h = Math.imul(h, 31) + buf[p];
+      for (p = i - 8; p < i; p++) h = Math.imul(h, 33) + buf[p];
+      h = Math.imul(h ^ buf[start + (len >> 1)], 40503) ^ buf[start + (len >> 2)];
+      h |= 0;
+      let idx = h & lMask;
+      let cur = null;
+      while (true) {
+        if (lLen[idx] === 0) {
+          lHash[idx] = h; lStart[idx] = start; lLen[idx] = len; lCount[idx] = 1; lLk[idx] = lk;
+          lDistinct.push(idx);
+          if (++lSize * 10 > lHash.length * 7) {
+            const oH = lHash, oS = lStart, oL = lLen, oC = lCount, oK = lLk;
+            const cap = oH.length * 2;
+            lHash = new Int32Array(cap); lStart = new Int32Array(cap);
+            lLen = new Int32Array(cap); lCount = new Int32Array(cap); lLk = new Float64Array(cap); lMask = cap - 1;
+            for (let qq = 0; qq < lDistinct.length; qq++) {
+              const oi = lDistinct[qq];
+              let ix = oH[oi] & lMask;
+              while (lLen[ix] !== 0) ix = (ix + 1) & lMask;
+              lHash[ix] = oH[oi]; lStart[ix] = oS[oi]; lLen[ix] = oL[oi]; lCount[ix] = oC[oi]; lLk[ix] = oK[oi];
+              lDistinct[qq] = ix;
+            }
+          }
+          break;
+        }
+        if (lHash[idx] === h && lLen[idx] === len) {
+          if (cur === null) cur = buf.subarray(start, i);
+          if (cur.equals(buf.subarray(lStart[idx], lStart[idx] + len))) { lCount[idx]++; break; }
+        }
+        idx = (idx + 1) & lMask;
+      }
+    }
+  }
+
+  // ---- selection via counts array ----
+  const tabs = [null, t1, t2, t3, t4];
+  const totalDistinct = distinct.length + mKeysList.length + lDistinct.length;
+  if (totalDistinct === 0) return '';
+
+  const counts = new Int32Array(totalDistinct);
+  let pos = 0, max = 0;
+  for (let k = 0; k < distinct.length; k++) {
+    const key = distinct[k];
+    const c = tabs[key >> 19][key & 524287];
+    counts[pos++] = c; if (c > max) max = c;
+  }
+  for (let k = 0; k < mIdxList.length; k++) {
+    const c = mCounts[mIdxList[k]];
+    counts[pos++] = c; if (c > max) max = c;
+  }
+  for (let k = 0; k < lDistinct.length; k++) {
+    const c = lCount[lDistinct[k]];
+    counts[pos++] = c; if (c > max) max = c;
+  }
+
+  // finalist slots: code (code26, or start offset when len>10), len, count, lk
+  const fCode = [], fLen = [], fCount = [], fLk = [];
+  function wordOf(code, len) {
+    if (len <= 10) return decode26(code, len);
+    return buf.toString('latin1', code, code + len);
+  }
+  function candLess(lk, len, code, tLk, tLen, tCode, j) {
+    if (lk !== tLk[j]) return lk < tLk[j];
+    if (len !== tLen[j]) return len < tLen[j];
+    return wordOf(code, len) < wordOf(tCode[j], tLen[j]);
+  }
+  function slotLess(tLk, tLen, tCode, a, b) {
+    if (tLk[a] !== tLk[b]) return tLk[a] < tLk[b];
+    if (tLen[a] !== tLen[b]) return tLen[a] < tLen[b];
+    return wordOf(tCode[a], tLen[a]) < wordOf(tCode[b], tLen[b]);
+  }
+
+  if (totalDistinct <= 10) {
+    pos = 0;
+    for (let k = 0; k < distinct.length; k++) {
+      const key = distinct[k], len = key >> 19, code = key & 524287;
+      fCode.push(code); fLen.push(len); fCount.push(counts[pos++]); fLk.push(distinctLk[k]);
+    }
+    for (let k = 0; k < mKeysList.length; k++) {
+      const key = mKeysList[k], len = key % 16, code = (key - len) / 16;
+      fCode.push(code); fLen.push(len); fCount.push(counts[pos++]); fLk.push(mLk[mIdxList[k]]);
+    }
+    for (let k = 0; k < lDistinct.length; k++) {
+      const idx = lDistinct[k];
+      fCode.push(lStart[idx]); fLen.push(lLen[idx]); fCount.push(counts[pos++]); fLk.push(lLk[idx]);
+    }
+  } else {
+    const hist = new Int32Array(max + 1);
+    for (let k = 0; k < totalDistinct; k++) hist[counts[k]]++;
+    let above = 0, T = max;
+    while (above + hist[T] < 10) { above += hist[T]; T--; }
+    const need = 10 - above;
+    const tLk = [], tLen = [], tCode = [];
+    let worstIdx = -1;
+    pos = 0;
+    for (let k = 0; k < distinct.length; k++) {
+      const c = counts[pos++];
+      if (c < T) continue;
+      const key = distinct[k], len = key >> 19, code = key & 524287;
+      const lk = distinctLk[k];
+      if (c > T) { fCode.push(code); fLen.push(len); fCount.push(c); fLk.push(lk); }
+      else if (tLk.length < need) {
+        tLk.push(lk); tLen.push(len); tCode.push(code);
+        if (worstIdx < 0 || slotLess(tLk, tLen, tCode, worstIdx, tLk.length - 1)) worstIdx = tLk.length - 1;
+      } else if (lk < tLk[worstIdx] || (lk === tLk[worstIdx] && candLess(lk, len, code, tLk, tLen, tCode, worstIdx))) {
+        tLk[worstIdx] = lk; tLen[worstIdx] = len; tCode[worstIdx] = code;
+        worstIdx = 0;
+        for (let j = 1; j < tLk.length; j++) if (slotLess(tLk, tLen, tCode, worstIdx, j)) worstIdx = j;
+      }
+    }
+    for (let k = 0; k < mKeysList.length; k++) {
+      const c = counts[pos++];
+      if (c < T) continue;
+      const key = mKeysList[k], len = key % 16, code = (key - len) / 16;
+      const lk = mLk[mIdxList[k]];
+      if (c > T) { fCode.push(code); fLen.push(len); fCount.push(c); fLk.push(lk); }
+      else if (tLk.length < need) {
+        tLk.push(lk); tLen.push(len); tCode.push(code);
+        if (worstIdx < 0 || slotLess(tLk, tLen, tCode, worstIdx, tLk.length - 1)) worstIdx = tLk.length - 1;
+      } else if (lk < tLk[worstIdx] || (lk === tLk[worstIdx] && candLess(lk, len, code, tLk, tLen, tCode, worstIdx))) {
+        tLk[worstIdx] = lk; tLen[worstIdx] = len; tCode[worstIdx] = code;
+        worstIdx = 0;
+        for (let j = 1; j < tLk.length; j++) if (slotLess(tLk, tLen, tCode, worstIdx, j)) worstIdx = j;
+      }
+    }
+    for (let k = 0; k < lDistinct.length; k++) {
+      const c = counts[pos++];
+      if (c < T) continue;
+      const idx = lDistinct[k];
+      const code = lStart[idx], len = lLen[idx];
+      const lk = lLk[idx];
+      if (c > T) { fCode.push(code); fLen.push(len); fCount.push(c); fLk.push(lk); }
+      else if (tLk.length < need) {
+        tLk.push(lk); tLen.push(len); tCode.push(code);
+        if (worstIdx < 0 || slotLess(tLk, tLen, tCode, worstIdx, tLk.length - 1)) worstIdx = tLk.length - 1;
+      } else if (lk < tLk[worstIdx] || (lk === tLk[worstIdx] && candLess(lk, len, code, tLk, tLen, tCode, worstIdx))) {
+        tLk[worstIdx] = lk; tLen[worstIdx] = len; tCode[worstIdx] = code;
+        worstIdx = 0;
+        for (let j = 1; j < tLk.length; j++) if (slotLess(tLk, tLen, tCode, worstIdx, j)) worstIdx = j;
+      }
+    }
+    for (let j = 0; j < tLk.length; j++) {
+      fCode.push(tCode[j]); fLen.push(tLen[j]); fCount.push(T); fLk.push(tLk[j]);
+    }
+  }
+
+  // sort finalists (<=10): count desc, lex asc — insertion sort on indices
+  const order = [];
+  for (let k = 0; k < fCode.length; k++) order.push(k);
+  for (let a = 1; a < order.length; a++) {
+    const cur = order[a];
+    let b2 = a - 1;
+    while (b2 >= 0) {
+      const o = order[b2];
+      let before;
+      if (fCount[cur] !== fCount[o]) before = fCount[cur] > fCount[o];
+      else if (fLk[cur] !== fLk[o]) before = fLk[cur] < fLk[o];
+      else if (fLen[cur] !== fLen[o]) before = fLen[cur] < fLen[o];
+      else before = wordOf(fCode[cur], fLen[cur]) < wordOf(fCode[o], fLen[o]);
+      if (!before) break;
+      order[b2 + 1] = o;
+      b2--;
+    }
+    order[b2 + 1] = cur;
+  }
+  let out = '';
+  for (const k of order) out += wordOf(fCode[k], fLen[k]) + ' ' + fCount[k] + '\n';
+  return out;
+}
+
+// ---- I/O: /input/<id>.in -> /output/<id>.out (env dirs honoured) ----
+const IN_DIR = process.env.MAKEFUN_INPUT_DIR || '/input';
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+let names = null;
+try { names = readdirSync(IN_DIR); } catch { names = null; }
+if (names && names.length > 0) {
+  const name = names.find(x => x.endsWith('.in')) || names[0];
+  const id = name.endsWith('.in') ? name.slice(0, -3) : name;
+  const buf = readFileSync(IN_DIR + '/' + name);
+  writeFileSync(OUT_DIR + '/' + id + '.out', solve(buf));
+} else {
+  // fallback only when no input file exists (never in grading)
+  const buf = readFileSync(0);
+  process.stdout.write(solve(buf));
+}
